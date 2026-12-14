@@ -1,0 +1,81 @@
+name: Build Dark Music APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - name: Find the project (auto-unzips the newest Dark Music zip)
+        id: loc
+        run: |
+          F=""; BEST=""; BT=0
+          for Z in *.zip; do
+            [ -f "$Z" ] || continue
+            case "${Z,,}" in *dark*|*music*) ;; *) continue ;; esac
+            T=$(git log -1 --format=%ct -- "$Z")
+            if [ "${T:-0}" -ge "$BT" ]; then BT=${T:-0}; BEST="$Z"; fi
+          done
+          if [ -n "$BEST" ]; then
+            echo "Using zip: $BEST"
+            rm -rf _proj && mkdir -p _proj
+            unzip -q "$BEST" -d _proj
+            F=$(find _proj -name settings.gradle.kts | head -1)
+          fi
+          if [ -z "$F" ]; then
+            F=$(find . -name settings.gradle.kts -not -path './.git/*' | head -1)
+          fi
+          if [ -z "$F" ]; then
+            echo "Project not found. Upload the Dark Music zip (its name must contain 'Dark' or 'Music') to the repo root."
+            ls -R | head -40; exit 1
+          fi
+          echo "dir=$(dirname "$F")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+
+      - name: Build debug APK
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          for i in 1 2 3; do
+            if gradle assembleDebug --no-daemon --console=plain > build.log 2>&1; then
+              tail -5 build.log; exit 0
+            fi
+            if grep -qiE "^e: |error:" build.log; then
+              echo "=============== ERRORS (send me this part) ==============="
+              grep -iE -B1 -A3 "^e: |error:" build.log | head -90
+              exit 1
+            fi
+            echo "Attempt $i failed (probably network), retrying in 40s..."; sleep 40
+          done
+          echo "=============== LAST LOG ==============="
+          tail -80 build.log
+          exit 1
+
+      - name: Build release APK (smaller and faster)
+        continue-on-error: true
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          gradle assembleRelease --no-daemon --console=plain > release.log 2>&1 || {
+            echo "=============== RELEASE BUILD ERRORS (debug APK is still fine) ==============="
+            grep -iE -B1 -A3 "^e: |error:|R8|Missing class" release.log | head -60
+            exit 1
+          }
+
+      - name: Collect APKs
+        run: |
+          mkdir -p out
+          cp "${{ steps.loc.outputs.dir }}"/app/build/outputs/apk/release/*.apk out/Dark-Music-release.apk 2>/dev/null || true
+          cp "${{ steps.loc.outputs.dir }}"/app/build/outputs/apk/debug/*.apk out/Dark-Music-debug.apk
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dark-Music-APK
+          path: out/*.apk
